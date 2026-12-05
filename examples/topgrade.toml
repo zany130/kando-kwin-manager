@@ -1,0 +1,3 @@
+# Merge into an existing [post_commands] section; do not duplicate the section.
+[post_commands]
+"Prepare Kando KWin integration" = "~/.local/bin/kando-kwin-manager update"

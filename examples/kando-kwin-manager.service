@@ -1,0 +1,11 @@
+[Unit]
+Description=Select a cached Kando KWin plugin (offline)
+Before=plasma-kwin_wayland.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/kando-kwin-manager activate
+TimeoutStartSec=15s
+
+[Install]
+WantedBy=plasma-kwin_wayland.service

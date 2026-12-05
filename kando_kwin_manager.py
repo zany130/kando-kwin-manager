@@ -310,6 +310,7 @@ rpm -qa | sort > /out/build-packages.txt
 '''
         (stage / 'build.sh').write_text(script)
         command = ['podman', 'run', '--rm', '--cidfile', stage / 'container.id', '--security-opt=no-new-privileges',
+                   '--label', 'io.github.zany130.kando-kwin-manager=' + hashlib.sha256(str(destination.parent.parent).encode()).hexdigest(),
                    '--pids-limit=512', '-v', f'{stage.resolve()}:/out:Z', image,
                    'bash', '/out/build.sh']
         print(f'Building {release} for KWin {target["packages"]["kwin-libs"]["version"]} in rootless Podman', flush=True)
@@ -388,6 +389,7 @@ class Manager:
             self.cache.mkdir(parents=True, exist_ok=True)
             # Failed builds stay in a clearly separate work directory for diagnosis.
             stage = Path(tempfile.mkdtemp(prefix='work-', dir=self.data))
+            (stage / '.manager-owned').write_text('kando-kwin-manager:work-v1\n')
             artifact = stage / PLUGIN
             provenance = None
             if not rebuild:
@@ -493,8 +495,302 @@ class Manager:
                     shutil.rmtree(entry)
 
 
+VERSION = '0.2.0'
+UNIT = 'kando-kwin-manager.service'
+APP = 'menu.kando.Kando'
+OWNER = '# Managed by kando-kwin-manager\n'
+
+
+def attempt(args, default=None):
+    try:
+        return run(args, timeout=10)
+    except Error:
+        return default
+
+
+def bus(method, *args):
+    return ['busctl', '--user', 'call', 'org.kde.KWin', '/Effects',
+            'org.kde.kwin.Effects', method, *args]
+
+
+def check_releases():
+    """Report new releases; compilation remains pinned to reviewed source commits."""
+    try:
+        latest = json.loads(fetch(f'https://api.github.com/repos/{UPSTREAM}/releases/latest'))
+        tag = latest['tag_name']
+        if tag not in COMMITS:
+            print(f'Upstream {tag} is available; this manager supports {RELEASE}. '
+                  'Upgrade the manager for reviewed support of newer plugin releases.')
+        else:
+            print(f'Upstream supported release: {tag}')
+    except (OSError, ValueError, KeyError, Error) as e:
+        print(f'Upstream release check unavailable: {e}; using pinned {RELEASE}', file=sys.stderr)
+
+
+def prepare(manager, release, roots, rebuild=False, jobs=2):
+    errors = []
+    for root in roots:
+        try:
+            manager.update(root, release, rebuild, jobs)
+        except (Error, OSError, ValueError) as e:
+            errors.append(f'{root}: {e}')
+    return errors
+
+
+def integration_paths(config):
+    return {
+        'environment': config / 'environment.d/90-kando-kwin-manager.conf',
+        'service': config / 'systemd/user' / UNIT,
+        'topgrade': config / 'topgrade.d/kando-kwin-manager.toml',
+    }
+
+
+class Integration:
+    """Opt-in desktop configuration; independent of ujust and image builders."""
+    def __init__(self, manager, config=None, executable=None):
+        self.manager = manager
+        self.config = (config or Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))).absolute()
+        self.executable = (executable or Path(__file__)).resolve()
+        self.paths = integration_paths(self.config)
+        self.state_path = manager.data / 'integration.json'
+
+    def state(self):
+        if self.state_path.is_symlink():
+            raise Error('Integration ownership state must not be a symlink')
+        if self.state_path.exists():
+            return json.loads(self.state_path.read_text())
+        return {'schema': 1, 'files': {}, 'effect': False, 'service': False}
+
+    def save(self, state):
+        self.manager.data.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='.integration-', dir=self.manager.data)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                json.dump(state, stream, indent=2)
+                stream.write('\n')
+            os.replace(temp, self.state_path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def contents(self, release):
+        import shlex
+        args = [str(self.executable), '--data-dir', str(self.manager.data),
+                '--plugin-path', str(self.manager.plugin), '--release', release]
+        def unit_quote(value):
+            return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+        service = (OWNER + '[Unit]\nDescription=Select a cached Kando KWin plugin (offline)\n'
+                   'Before=plasma-kwin_wayland.service\n\n[Service]\nType=oneshot\n'
+                   'ExecStart=:' + ' '.join(unit_quote(x) for x in args + ['activate']) +
+                   '\nTimeoutStartSec=15s\n\n[Install]\nWantedBy=plasma-kwin_wayland.service\n')
+        # A separate file extends earlier assignments and never edits another file.
+        if tuple(self.manager.plugin.parts[-4:]) != ('kwin', 'effects', 'plugins', PLUGIN):
+            raise Error('Setup requires the standard kwin/effects/plugins/kandointegration.so layout')
+        plugin_root = str(self.manager.plugin.parents[3])
+        if re.search(r'''[\s"'$#\\]''', plugin_root):
+            raise Error('Setup plugin search path contains unsupported environment.d characters')
+        environment = OWNER + 'QT_PLUGIN_PATH=' + plugin_root + ':${QT_PLUGIN_PATH:-/usr/lib64/qt6/plugins}\n'
+        topgrade = OWNER + '[post_commands]\n"Kando KWin integration" = ' + json.dumps(shlex.join(args + ['update'])) + '\n'
+        return {'environment': environment, 'service': service, 'topgrade': topgrade}
+
+    def preflight(self, state, contents):
+        for key, path in self.paths.items():
+            if path.is_symlink():
+                raise Error(f'Refusing symlink configuration: {path}')
+            if path.exists() and state['files'].get(str(path)) != sha(path):
+                raise Error(f'Unmanaged or modified configuration left untouched: {path}')
+        if (self.manager.plugin.exists() or self.manager.plugin.is_symlink()) and not self.manager.managed():
+            raise Error(f'Back up the existing unmanaged plugin outside Qt search paths first: {self.manager.plugin}')
+        # Confirm session support before installing software or writing configuration.
+        if attempt(['systemctl', '--user', 'show', 'plasma-kwin_wayland.service', '--property=LoadState', '--value']) != 'loaded':
+            raise Error('This setup requires the Plasma Wayland systemd user service')
+        for tool in ('flatpak', 'kwriteconfig6', 'kreadconfig6', 'topgrade'):
+            if not shutil.which(tool):
+                raise Error(f'Required setup tool unavailable: {tool}; no host packages will be installed')
+
+    def setup(self, release):
+        with self.manager.lock('integration'):
+            state = self.state()
+            contents = self.contents(release)
+            self.preflight(state, contents)
+            current = detect()
+            print(f'Installed KWin: {current["packages"]["kwin-libs"]["version"]}')
+            if attempt(['flatpak', 'info', APP]) is None:
+                run(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub',
+                     'https://flathub.org/repo/flathub.flatpakrepo'], timeout=120)
+                run(['flatpak', 'install', '--user', '--noninteractive', '-y', 'flathub', APP], timeout=1800)
+            roots = [Path('/')]
+            errors = []
+            try:
+                staged = discover_staged()
+                if staged:
+                    roots.append(staged)
+            except (Error, OSError, ValueError) as e:
+                errors.append(f'Staged deployment unverified: {e}')
+            check_releases()
+            errors.extend(prepare(self.manager, release, roots))
+            # Record ownership before each mutation so an interrupted setup can resume.
+            for key, path in self.paths.items():
+                state['files'][str(path)] = hashlib.sha256(contents[key].encode()).hexdigest()
+                self.save(state)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not path.exists():
+                    with path.open('x') as stream:
+                        stream.write(contents[key])
+                elif path.read_text() != contents[key]:
+                    # Preflight already verified that the old contents are ours.
+                    fd, name = tempfile.mkstemp(prefix='.kando-', dir=path.parent)
+                    temp = Path(name)
+                    try:
+                        with os.fdopen(fd, 'w') as stream:
+                            stream.write(contents[key])
+                        os.replace(temp, path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+            state['effect'] = True
+            self.save(state)
+            run(['kwriteconfig6', '--file', 'kwinrc', '--group', 'Plugins', '--key',
+                 'kandointegrationEnabled', '--type', 'bool', 'true'])
+            self.manager.activate(release)
+            run(['systemctl', '--user', 'daemon-reload'])
+            state['service'] = True
+            self.save(state)
+            run(['systemctl', '--user', 'enable', UNIT])
+            print('Setup configured. Log out and back in so KWin inherits the plugin path and loads the effect. '
+                  'Restart Kando after login. No compilation runs during login.')
+            if errors:
+                raise Error('Setup configured with native fallback; preparation incomplete:\n' + '\n'.join(errors))
+
+    def remove(self, purge=False, purge_builds=False):
+        with self.manager.lock('integration'):
+            state = self.state()
+            if not self.state_path.exists():
+                print('No manager-owned setup found; nothing changed')
+                return
+            service_path = self.paths['service']
+            service_owned = (not service_path.is_symlink() and service_path.is_file()
+                             and state['files'].get(str(service_path)) == sha(service_path))
+            if state.get('service') and service_owned:
+                run(['systemctl', '--user', 'disable', '--now', UNIT])
+                state['service'] = False
+                self.save(state)
+            if state.get('effect'):
+                run(['kwriteconfig6', '--file', 'kwinrc', '--group', 'Plugins', '--key',
+                     'kandointegrationEnabled', '--type', 'bool', 'false'])
+                # Only unload this effect; absence of KWin/session bus is harmless.
+                attempt(bus('unloadEffect', 's', 'kandointegration'))
+                state['effect'] = False
+                self.save(state)
+            with self.manager.lock('state'):
+                if self.manager.managed():
+                    self.manager.plugin.unlink()
+            preserved = []
+            for filename, digest in list(state['files'].items()):
+                path = Path(filename)
+                if path not in self.paths.values():
+                    preserved.append(filename)
+                    continue
+                if not path.exists() and not path.is_symlink():
+                    del state['files'][filename]
+                elif not path.is_symlink() and path.is_file() and sha(path) == digest:
+                    path.unlink()
+                    del state['files'][filename]
+                else:
+                    preserved.append(filename)
+            self.save(state)
+            run(['systemctl', '--user', 'daemon-reload'])
+            if purge:
+                if preserved:
+                    raise Error('Configuration was edited; cache retained because activation may still be configured')
+                with self.manager.lock('update'), self.manager.lock('state'):
+                    for entry in self.manager.entries():
+                        meta = json.loads((entry / 'manifest.json').read_text())
+                        self.manager.verified(entry, meta['target'], meta['release'])
+                        shutil.rmtree(entry)
+                print('Removed verified cached plugin binaries. Failed build work directories are retained for review.')
+            if purge_builds:
+                if preserved:
+                    raise Error('Configuration was edited; build cleanup deferred')
+                with self.manager.lock('update'):
+                    label = 'io.github.zany130.kando-kwin-manager=' + hashlib.sha256(str(self.manager.data).encode()).hexdigest()
+                    containers = run(['podman', 'ps', '-a', '--filter', 'label=' + label, '--format', '{{.ID}}'])
+                    for cid in containers.splitlines():
+                        if not re.fullmatch(r'[0-9a-f]{12,64}', cid):
+                            raise Error('Unexpected container ID')
+                        run(['podman', 'rm', '--force', cid])
+                    for directory in self.manager.data.glob('work-*'):
+                        marker = directory / '.manager-owned'
+                        if (not directory.is_symlink() and marker.is_file() and not marker.is_symlink()
+                                and marker.read_text() == 'kando-kwin-manager:work-v1\n'):
+                            shutil.rmtree(directory)
+            if not state['files'] and not state.get('service'):
+                self.state_path.unlink()
+            if preserved:
+                print('Preserved modified files; review manually: ' + ', '.join(preserved))
+            print('Kando, its menus, Flatpak remotes and unrelated settings were preserved. '
+                  'Log out/in and restart Kando to use its fallback. '
+                  'Build containers use --rm; cleanup never removes shared containers or images.')
+
+    def status(self, release):
+        current = detect()
+        result = dict(manager_version=VERSION, booted=current, plugin_path=str(self.manager.plugin),
+                      managed=self.manager.managed(),
+                      kando_version=attempt(['flatpak', 'info', '--show-version', APP], 'not installed or unavailable'),
+                      kwin_running_version=attempt(['kwin_wayland', '--version'], 'unavailable'),
+                      effect_loaded=attempt(bus('isEffectLoaded', 's', 'kandointegration'), 'unknown'),
+                      activation_service=attempt(['systemctl', '--user', 'is-enabled', UNIT], 'disabled or unavailable'))
+        # kwin --version describes the installed executable, not an already running process.
+        result['kwin_executable_version'] = result.pop('kwin_running_version')
+        try:
+            root = discover_staged()
+            result['staged'] = detect(root) if root else None
+        except (Error, OSError, ValueError) as e:
+            result['staged_error'] = str(e)
+        result['native_interface_present'] = attempt([
+            'busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'NameHasOwner', 's', 'menu.kando.KWinIntegration'], 'unknown')
+        result['selected_artifact'] = None
+        result['selected_abi_compatible'] = False
+        if self.manager.plugin.is_symlink():
+            result['selected_artifact'] = str(self.manager.plugin.resolve())
+        if self.manager.managed():
+            try:
+                artifact = self.manager.plugin.resolve()
+                meta = json.loads((artifact.parent / 'manifest.json').read_text())
+                self.manager.verified(artifact.parent, current, meta['release'])
+                validate_dependencies(artifact, current)
+                result['selected_plugin_release'] = meta['release']
+                result['selected_kwin_version'] = meta['target']['packages']['kwin-libs']['version']
+                result['selected_abi_compatible'] = True
+            except (Error, OSError, ValueError, KeyError) as e:
+                result['selected_error'] = str(e)
+        elif self.manager.plugin.exists():
+            try:
+                validate_binary(self.manager.plugin, current)
+                validate_dependencies(self.manager.plugin, current)
+                result['selected_abi_compatible'] = True
+                result['selected_plugin_release'] = 'unmanaged; release unknown'
+            except (Error, OSError, ValueError) as e:
+                result['selected_error'] = str(e)
+        result['cached'] = []
+        for entry in self.manager.entries():
+            try:
+                meta = json.loads((entry / 'manifest.json').read_text())
+                result['cached'].append(dict(id=entry.name, release=meta['release'],
+                    kwin=meta['target']['packages']['kwin-libs']['version']))
+            except (OSError, ValueError, KeyError) as e:
+                result['cached'].append(dict(id=entry.name, error=str(e)))
+        state = self.state()
+        path = self.paths['topgrade']
+        result['topgrade_configured'] = (not path.is_symlink() and path.is_file()
+            and state['files'].get(str(path)) == sha(path))
+        result['note'] = 'Selected on-disk artifact is for next KWin start; loaded in-memory version cannot be inferred from this link.'
+        return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', action='version', version=VERSION)
     parser.add_argument('--data-dir', type=Path, default=Path(os.environ.get('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'kando-kwin-manager')
     parser.add_argument('--plugin-path', type=Path, default=Path.home() / '.local/lib64/qt6/plugins/kwin/effects/plugins' / PLUGIN)
     parser.add_argument('--release', choices=COMMITS, default=RELEASE)
@@ -505,6 +801,11 @@ def main(argv=None):
         group.add_argument('--target-root', type=Path, help='Explicit mounted Fedora deployment; prepare only')
         group.add_argument('--booted-only', action='store_true')
         p.add_argument('--jobs', type=int, default=2, choices=range(1, 65), metavar='1..64')
+    commands.add_parser('setup')
+    remove = commands.add_parser('remove')
+    remove.add_argument('--purge-cache', action='store_true')
+    remove.add_argument('--purge-builds', action='store_true')
+    remove.add_argument('--yes', action='store_true', help='Keep cache without prompting unless --purge-cache is set')
     commands.add_parser('activate')
     commands.add_parser('status')
     commands.add_parser('list')
@@ -516,7 +817,18 @@ def main(argv=None):
     try:
         if os.geteuid() == 0:
             raise Error('Run as your normal desktop user, never as root')
-        if args.command in ('update', 'rebuild'):
+        if args.command == 'setup':
+            Integration(manager).setup(args.release)
+        elif args.command == 'remove':
+            purge = args.purge_cache
+            if not purge and not args.yes and sys.stdin.isatty():
+                purge = input('Also remove verified cached plugin binaries? [y/N] ').strip().lower() == 'y'
+            purge_builds = args.purge_builds
+            if not purge_builds and not args.yes and sys.stdin.isatty():
+                purge_builds = input('Also remove manager-owned build containers and temporary build files? [y/N] ').strip().lower() == 'y'
+            Integration(manager).remove(purge, purge_builds)
+        elif args.command in ('update', 'rebuild'):
+            check_releases()
             roots = [args.target_root or Path('/')]
             staged_error = None
             if not args.target_root and not args.booted_only:
@@ -546,23 +858,7 @@ def main(argv=None):
                 raise Error('--keep must be at least 1')
             manager.clean(args.keep, args.apply)
         else:
-            current = detect()
-            result = dict(booted=current, plugin_path=str(manager.plugin),
-                          managed=manager.managed(), link=os.readlink(manager.plugin) if manager.plugin.is_symlink() else None,
-                          cached_candidates=len(manager.candidates(current, args.release)))
-            try:
-                root = discover_staged()
-                result['staged'] = detect(root) if root else None
-            except (Error, OSError, ValueError) as e:
-                result['staged_error'] = str(e)
-            try:
-                result['native_interface_present'] = run([
-                    'busctl', '--user', 'call', 'org.freedesktop.DBus',
-                    '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
-                    's', 'menu.kando.KWinIntegration'], timeout=5) == 'b true'
-            except Error as e:
-                result['session_bus_error'] = str(e)
-            print(json.dumps(result, indent=2))
+            print(json.dumps(Integration(manager).status(args.release), indent=2))
         return 0
     except (Error, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
         print(f'Error: {e}', file=sys.stderr)

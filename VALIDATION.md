@@ -64,3 +64,17 @@ user path and optional login unit, then log out/in. Inspect the service journal 
 KWin's D-Bus interface. Reboot into the prepared deployment and repeat, followed by a
 rollback if desired. Verify fallback separately with no compatible managed cache entry.
 Do not remove or restart a plugin during unsaved desktop work to run these checks.
+
+## v0.2.0 integration validation
+
+- 44 tests pass, including mocked setup, repeated setup, Flatpak scope, ownership
+  conflicts, edited-file preservation, removal, labeled-build cleanup and status.
+- Generated service passed `systemd-analyze --user verify` without installation.
+- The real systemd environment generator, pointed at a temporary configuration,
+  preserved an existing `/existing/plugins` path while adding the user plugin root.
+- Read-only introspection confirmed KWin's `isEffectLoaded` and `unloadEffect` APIs;
+  installed Topgrade reports 17.17.0.
+- Setup, Flatpak installation, effect changes and removal were tested with mocked
+  commands and temporary directories, not executed against the live desktop.
+- Source preparation and rollback validation from the original implementation remain
+  applicable; this release does not change the pinned plugin source or ABI policy.

@@ -316,7 +316,7 @@ class ManagerTests(unittest.TestCase):
             self.manager.update(Path('/'), m.RELEASE)
 
     def test_unknown_staged_reports_partial_failure(self):
-        with patch.object(m, 'discover_staged', side_effect=m.Error('unverified')), patch.object(m.Manager, 'update') as update:
+        with patch.object(m, 'check_releases'), patch.object(m, 'discover_staged', side_effect=m.Error('unverified')), patch.object(m.Manager, 'update') as update:
             self.assertEqual(m.main(['update']), 1)
             update.assert_called_once()
 

@@ -20,6 +20,54 @@ Distrobox. Builds use disposable rootless Fedora containers with only a fresh ou
 directory mounted. The existing `fedora` Distrobox is not changed. If requirements are
 missing, arrange them separately; this project never installs host dependencies.
 
+## Opt-in desktop setup (v0.2.0)
+
+After installing the manager executable, run as your normal desktop user:
+
+```sh
+kando-kwin-manager setup
+kando-kwin-manager status
+kando-kwin-manager update
+kando-kwin-manager remove
+```
+
+`setup` installs the Kando Flatpak in user scope only when no installation is found.
+It prepares the booted and staged targets, enables the Kando effect in `kwinrc`, and
+creates separate owned files under `environment.d`, `systemd/user`, and `topgrade.d`.
+It enables offline selection before the Plasma Wayland service. **Log out/in** to
+apply the search path and load the plugin, then restart Kando. It never restarts your
+compositor. Preparation failures are reported with a nonzero exit while leaving
+fallback and automatic preparation configured for a later retry.
+
+Setup requires existing Flatpak, KDE configuration tools, Topgrade, and the Plasma
+Wayland systemd service. It never installs host packages. Existing unmanaged plugin
+files or conflicting configuration files are refused before changes; back up a manual
+plugin outside Qt's search paths first. Repeated setup is safe. Environment paths
+from earlier files are extended, not replaced; a later user environment assignment
+can still override the result. The user remains in control of that ordering.
+
+`remove` disables the effect and the unedited owned activation unit, removes owned
+configuration and the managed plugin link, and offers to purge caches and build
+leftovers. For scripts, use `remove --yes` to keep caches, or explicitly add
+`--purge-cache` and/or `--purge-builds`. Edited configuration files are preserved and
+reported for manual review. Kando itself, menus, Flatpak remotes, shared Podman images,
+and unrelated settings remain. Build cleanup only selects containers labeled for
+this data directory and marked temporary build directories; it never prunes Podman.
+
+Topgrade runs preparation when your normal update workflow runs Topgrade. No extra
+timer, background service or login build is installed. Systems that never invoke
+`setup` have no runtime activity from this manager.
+
+`update` checks upstream's latest release and reports newer unsupported releases.
+For safety, binary selection and compilation still use the reviewed plugin release
+pinned by the manager. Update the manager to gain support for newer plugin releases;
+it never silently compiles an unreviewed tag.
+
+Release archives contain only the executable and MIT license, with a SHA-256 sidecar.
+Distributions can install the executable in `/usr/bin` and leave all setup opt-in.
+Generate the release with `python3 scripts/package-release.py <output-directory>`.
+No native plugin or build dependencies are included in the archive.
+
 ## Install (explicit opt-in)
 
 Clone this repository, review the code, then copy the single Python program:
